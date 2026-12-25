@@ -145,7 +145,7 @@ class MainActivity : Activity() {
             override val art get() = media()?.let(::name)
             override fun games() = pick(ROMS)
             override fun artwork() = pick(MEDIA)
-            override fun covers() { if (busy.visibility != View.VISIBLE) this@MainActivity.covers() }
+            override fun covers() { if (busy.visibility != View.VISIBLE) this@MainActivity.covers(Covers.missing(library)) }
             override fun emulator(s: GameSystem) = this@MainActivity.emulator(s)
             override fun trophies() = account()
             override fun romm() = this@MainActivity.romm()
@@ -458,7 +458,7 @@ class MainActivity : Activity() {
         menu.row("Artwork Folder", name(media())) { pick(MEDIA) }
         if (Scraper.ready(this)) menu.row("ScreenScraper", Scraper.player(this) ?: "Sign In") { scraper() }
         val bare = Covers.missing(library).size
-        menu.row("Get Missing Covers", if (bare == 0) "None missing" else "$bare games") { if (bare > 0) covers() else toast("Every game has its cover.") }
+        menu.row("Get Missing Covers", if (bare == 0) "None missing" else "$bare games") { if (bare > 0) missing() else toast("Every game has its cover.") }
         menu.row("Back") { settings() }
         menu.open()
     }
@@ -647,19 +647,32 @@ class MainActivity : Activity() {
     }
 
     @Volatile private var stopped = false
-    private fun covers() {
+    /** Which system's covers to get, or all of them. */
+    private fun missing() {
+        val want = Covers.missing(library); val systems = want.groupBy { it.system }
+        if (systems.size < 2) return covers(want)
+        val menu = GlassMenu(this, "Get Missing Covers", "Covers and screenshots from the libretro project, free and without an account. Your own artwork stays as it is.")
+        for ((system, games) in systems) menu.row(system.name, "${games.size} ${if (games.size == 1) "game" else "games"}") { covers(games) }
+        menu.row("All Systems", "${want.size} games") { covers(want) }.row("Back") { files() }.open()
+    }
+
+    private fun covers(want: List<Game>) {
+        if (want.isEmpty() || busy.visibility == View.VISIBLE) return
         val mine = ++scans; stopped = false
         busyTitle.text = "Getting covers…"; busyLine.text = "B  Stop"; busy.visibility = View.VISIBLE
         worker.execute {
             val got = runCatching {
-                Covers.fetch(this, library, { system, done, all, found -> runOnUiThread { if (mine == scans) { busyLine.text = "$system  ·  $done of $all, $found found     B  Stop"; setup?.refresh("$system: $done of $all looked at, $found found") } } }) { stopped || isDestroyed }
+                Covers.fetch(this, library, want, { system, done, all, found -> runOnUiThread { if (mine == scans) { busyLine.text = "$system  ·  $done of $all, $found found     B  Stop"; setup?.refresh("$system: $done of $all looked at, $found found") } } }) { stopped || isDestroyed }
             }
-            got.onSuccess { if (it.second > 0) Library.keep(this, it.first) }
+            got.onSuccess { if (it.found > 0) Library.keep(this, it.library) }
             runOnUiThread {
                 if (isDestroyed || mine != scans) return@runOnUiThread
                 busy.visibility = View.GONE
-                got.onSuccess { (list, n) -> if (n > 0) show(list); toast(if (n == 0) "No covers found for these games." else "$n ${if (n == 1) "game has its cover" else "games have their covers"} now") }
-                    .onFailure { toast("Covers can't be reached. Is there internet?") }
+                got.onSuccess {
+                    val n = it.found; if (n > 0) show(it.library)
+                    val now = "$n ${if (n == 1) "game has its cover" else "games have their covers"} now"
+                    toast(if (it.missed) (if (n > 0) "$now. " else "") + "Some covers can't be reached. Try again later." else if (n == 0) "No covers found for these games." else now)
+                }.onFailure { toast("Covers can't be reached. Is there internet?") }
                 setup?.refresh("")
             }
         }

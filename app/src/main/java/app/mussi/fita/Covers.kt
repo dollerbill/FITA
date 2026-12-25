@@ -67,36 +67,53 @@ object Covers {
 
     fun missing(library: List<Game>) = library.filter { it.art["covers"] == null && it.system.id in Names.libretro }
 
+    /** The library with its new covers, how many games got one, and whether any couldn't be reached. */
+    class Got(val library: List<Game>, val found: Int, val missed: Boolean)
+
+    /** A picture from the libretro project's own files. Where two games share one, the second holds only the first one's name. */
+    private fun picture(repo: String, folder: String, file: String): ByteArray {
+        var name = file
+        repeat(3) {
+            val b = Store.bytes("https://raw.githubusercontent.com/libretro-thumbnails/$repo/master/$folder/${Uri.encode(name)}", 12 shl 20)
+            if (Scraper.picture(b)) return b
+            name = b.takeIf { it.size < 1024 }?.toString(Charsets.UTF_8)?.trim()?.takeIf { it.endsWith(".png") && '/' !in it } ?: error("Not a picture")
+        }
+        error("Not a picture")
+    }
+
     /**
-     * Fetches what it can, and gives back the library with it. Slow: never on
-     * the main thread. [tell] hears done, all and found; [stop] ends it early
-     * with what there is.
+     * Fetches covers for those in [want] it can, and gives back the [library]
+     * with them. Slow: never on the main thread. [tell] hears done, all and
+     * found; [stop] ends it early with what there is.
      */
-    fun fetch(context: Context, library: List<Game>, tell: (String, Int, Int, Int) -> Unit, stop: () -> Boolean): Pair<List<Game>, Int> {
-        val want = missing(library); var done = 0; var found = 0
+    fun fetch(context: Context, library: List<Game>, want: List<Game>, tell: (String, Int, Int, Int) -> Unit, stop: () -> Boolean): Got {
+        var done = 0; var found = 0; var missed = false
+        // Covers in a row that didn't arrive: after a few there's no use in asking for the rest.
+        var bad = 0
         val new = HashMap<String, Map<String, Uri>>()
         for ((system, games) in want.groupBy { it.system }) {
-            if (stop()) break
+            if (stop() || bad >= 3) break
             tell(system.name, done, want.size, found)
-            val name = Names.libretro.getValue(system.id)
+            val repo = Names.libretro.getValue(system.id).replace(' ', '_')
             // One list a system, then only pictures that are sure to be there.
             val list = runCatching {
-                val o = JSONObject(Store.bytes("https://api.github.com/repos/libretro-thumbnails/${name.replace(' ', '_')}/git/trees/master:Named_Boxarts", 24 shl 20).toString(Charsets.UTF_8)).getJSONArray("tree")
+                val o = JSONObject(Store.bytes("https://api.github.com/repos/libretro-thumbnails/$repo/git/trees/master:Named_Boxarts", 24 shl 20).toString(Charsets.UTF_8)).getJSONArray("tree")
                 Names.Covers((0 until o.length()).map { o.getJSONObject(it).getString("path") }.filter { it.endsWith(".png") })
             }.getOrElse { if (it is java.net.UnknownHostException) throw it; null }
+            if (list == null) { missed = true; done += games.size; continue }
             for (g in games) {
-                if (stop()) break
-                val file = list?.of(g.file)
+                if (stop() || bad >= 3) break
+                val file = list.of(g.file)
                 if (file != null) {
                     val got = HashMap<String, Uri>()
                     for ((kind, folder) in kinds) {
                         if (g.art[kind] != null) continue
                         val to = File(dir(context, system.id, kind).apply { mkdirs() }, Titles.key(g.file) + ".png")
                         val ok = to.isFile || runCatching {
-                            val b = Store.bytes("https://thumbnails.libretro.com/${Uri.encode(name)}/$folder/${Uri.encode(file)}", 12 shl 20)
-                            check(BitmapFactory.Options().apply { inJustDecodeBounds = true }.also { BitmapFactory.decodeByteArray(b, 0, b.size, it) }.outWidth > 0)
+                            val b = picture(repo, folder, file)
                             val next = File(to.path + ".new"); next.writeBytes(b); check(next.renameTo(to))
                         }.isSuccess
+                        if (kind == "covers") { if (ok) bad = 0 else { bad++; missed = true } }
                         if (ok) got[kind] = Uri.fromFile(to) else if (kind == "covers") break
                     }
                     if (got.isNotEmpty()) { new[g.id] = got; found++ }
@@ -104,6 +121,6 @@ object Covers {
                 done++; tell(system.name, done, want.size, found)
             }
         }
-        return library.map { g -> new[g.id]?.let { Game(g.system, g.file, g.rom, g.path, it + g.art, g.about, g.facts) } ?: g } to found
+        return Got(library.map { g -> new[g.id]?.let { Game(g.system, g.file, g.rom, g.path, it + g.art, g.about, g.facts) } ?: g }, found, missed)
     }
 }
